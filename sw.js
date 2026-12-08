@@ -1,93 +1,39 @@
-// Mes Notes — Service Worker
-// Pattern: bump CACHE_VERSION on each release to force update.
+// Service worker réseau d'abord : toutes les requêtes same-origin passent par le réseau,
+// le cache ne sert qu'hors ligne. Une mise à jour poussée sur GitHub arrive à la prochaine ouverture.
+// VERSION sert seulement à nettoyer les anciens caches : plus besoin de l'incrémenter pour qu'une mise à jour arrive.
+const VERSION = 'v11';
+const PREFIX = 'mes-notes-';
+const CACHE = PREFIX + VERSION;
+const PRECACHE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 
-const CACHE_VERSION = 'v10';
-const CACHE_NAME = `mes-notes-${CACHE_VERSION}`;
-
-const ASSETS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/icon-maskable-512.png',
-  // Google Fonts — best-effort caching of CSS; the font files themselves come from gstatic
-  'https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400;1,9..144,500&family=Inter+Tight:wght@400;500;600;700&display=swap',
-];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      // Use addAll but tolerate individual failures (e.g. cross-origin fonts)
-      Promise.all(
-        ASSETS.map((url) =>
-          cache.add(url).catch((err) => console.warn('SW: failed to cache', url, err))
-        )
-      )
-    ).then(() => self.skipWaiting())
-  );
+self.addEventListener('install', e => {
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    await Promise.allSettled(PRECACHE.map(u => c.add(u)));
+    await self.skipWaiting();
+  })());
 });
 
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
-      )
-    ).then(() => self.clients.claim())
-  );
+self.addEventListener('activate', e => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    // Toutes les PWA partagent l'origine app-weynii.github.io (donc le même Cache Storage) :
+    // on ne purge que les caches de CETTE app, jamais ceux des autres.
+    await Promise.all(keys.filter(k => k.startsWith(PREFIX) && k !== CACHE).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
 
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-
-  // Only handle GET
+self.addEventListener('fetch', e => {
+  const req = e.request;
   if (req.method !== 'GET') return;
-
-  const url = new URL(req.url);
-
-  // For same-origin navigations: network-first, fallback to cached index.html
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
-        return res;
-      }).catch(() =>
-        caches.match(req).then((r) => r || caches.match('./index.html'))
-      )
-    );
-    return;
-  }
-
-  // For same-origin static assets: cache-first
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
-          }
-          return res;
-        }).catch(() => cached);
-      })
-    );
-    return;
-  }
-
-  // Cross-origin (fonts.googleapis.com, fonts.gstatic.com): stale-while-revalidate
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req).then((res) => {
-        if (res && res.status === 200) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || fetchPromise;
-    })
-  );
+  if (new URL(req.url).origin !== self.location.origin) return; // CDN, polices, API : réseau direct
+  const nav = req.mode === 'navigate';
+  // cache: 'no-cache' revalide auprès du serveur (sinon GitHub Pages laisse le navigateur garder ~10 min).
+  // Une requête navigate ne peut pas être recréée avec des options : on passe par son URL.
+  const net = nav ? fetch(req.url, { cache: 'no-cache' }) : fetch(req, { cache: 'no-cache' });
+  e.respondWith(net.then(r => {
+    if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(nav ? './index.html' : req, copy)); }
+    return r;
+  }).catch(() => caches.match(nav ? './index.html' : req)));
 });
